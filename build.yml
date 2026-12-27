@@ -1,0 +1,267 @@
+name: build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write sources
+        run: |
+          mkdir -p src/shaderbg classes dex out
+
+          cat > src/shaderbg/Overlay.java <<'JAVA'
+          package shaderbg;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.RuntimeShader;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.SystemClock;
+          import android.util.Log;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
+          import java.util.Map;
+
+          public final class Overlay extends View {
+              private static final String SHADER =
+                  "uniform float2 size;\n"
+                + "uniform float time;\n"
+                + "half4 main(float2 p) {\n"
+                + "  float2 uv = p / size.x;\n"
+                + "  float h = size.y / size.x;\n"
+                + "  float w = sin(uv.x * 5.0 + time * 0.6 + sin(uv.y * 3.0 - time * 0.4))\n"
+                + "          + sin(uv.y * 4.0 - time * 0.5 + uv.x * 2.0);\n"
+                + "  float mist = smoothstep(0.2, 2.0, w) * smoothstep(0.0, h, uv.y);\n"
+                + "  float d = distance(uv, float2(0.78, 0.22));\n"
+                + "  float moon = 1.0 - smoothstep(0.11, 0.12, d);\n"
+                + "  float glow = exp(-d * 6.0) * (0.85 + 0.15 * sin(time));\n"
+                + "  float a = clamp(mist * 0.16 + glow * 0.18 + moon * 0.14, 0.0, 0.3);\n"
+                + "  float3 c = mix(float3(0.55, 0.0, 0.04), float3(0.95, 0.12, 0.08), moon);\n"
+                + "  return half4(c * a, a);\n"
+                + "}\n";
+
+              private static final Handler MAIN = new Handler(Looper.getMainLooper());
+              private static Overlay view;
+
+              private final RuntimeShader shader = new RuntimeShader(SHADER);
+              private final Paint paint = new Paint();
+              private final long start = SystemClock.uptimeMillis();
+
+              private Overlay(Context context) {
+                  super(context);
+                  paint.setShader(shader);
+                  setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+                  setZ(1000f);
+              }
+
+              @Override
+              protected void onDraw(Canvas canvas) {
+                  long ms = (SystemClock.uptimeMillis() - start) % 600000;
+                  shader.setFloatUniform("size", (float) getWidth(), (float) getHeight());
+                  shader.setFloatUniform("time", ms / 1000f);
+                  canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
+                  postInvalidateDelayed(33);
+              }
+
+              private static final Runnable TICK = new Runnable() {
+                  @Override
+                  public void run() {
+                      try {
+                          attach();
+                      } catch (Throwable e) {
+                          Log.e("shaderbg", "attach failed", e);
+                      }
+                      MAIN.postDelayed(this, 2000);
+                  }
+              };
+
+              private static Activity activity() throws Exception {
+                  Class<?> type = Class.forName("android.app.ActivityThread");
+                  Method current = type.getDeclaredMethod("currentActivityThread");
+                  current.setAccessible(true);
+                  Field list = type.getDeclaredField("mActivities");
+                  list.setAccessible(true);
+                  Map<?, ?> records = (Map<?, ?>) list.get(current.invoke(null));
+                  for (Object record : records.values()) {
+                      Field paused = record.getClass().getDeclaredField("paused");
+                      paused.setAccessible(true);
+                      if (paused.getBoolean(record)) continue;
+                      Field activity = record.getClass().getDeclaredField("activity");
+                      activity.setAccessible(true);
+                      return (Activity) activity.get(record);
+                  }
+                  return null;
+              }
+
+              private static void attach() throws Exception {
+                  Activity activity = activity();
+                  if (activity == null) return;
+                  ViewGroup root = (ViewGroup) activity.getWindow().getDecorView();
+                  if (view != null && view.getParent() == root) return;
+                  detach();
+                  view = new Overlay(activity);
+                  root.addView(view, new ViewGroup.LayoutParams(-1, -1));
+              }
+
+              private static void detach() {
+                  if (view != null && view.getParent() != null) {
+                      ((ViewGroup) view.getParent()).removeView(view);
+                  }
+                  view = null;
+              }
+
+              public static void start() {
+                  MAIN.post(() -> {
+                      MAIN.removeCallbacks(TICK);
+                      TICK.run();
+                  });
+              }
+
+              public static void stop() {
+                  MAIN.post(() -> {
+                      MAIN.removeCallbacks(TICK);
+                      detach();
+                  });
+              }
+          }
+          JAVA
+
+          cat > src/loader.c <<'C'
+          #include <android/log.h>
+          #include <dlfcn.h>
+          #include <jni.h>
+          #include "dex.h"
+
+          #define LOG(...) __android_log_print(ANDROID_LOG_ERROR, "shaderbg", __VA_ARGS__)
+
+          typedef jint (*GetVms)(JavaVM **, jsize, jsize *);
+          static JavaVM *vm;
+          static jclass overlay;
+
+          static JNIEnv *enter(int *attached) {
+              JNIEnv *env = NULL;
+              *attached = 0;
+              if (!vm) {
+                  void *lib = dlopen("libnativehelper.so", RTLD_NOW);
+                  GetVms get = lib ? (GetVms)dlsym(lib, "JNI_GetCreatedJavaVMs") : NULL;
+                  jsize count = 0;
+                  if (!get || get(&vm, 1, &count) != JNI_OK || count == 0) return NULL;
+              }
+              if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) return env;
+              if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return NULL;
+              *attached = 1;
+              return env;
+          }
+
+          static int failed(JNIEnv *env) {
+              if (!(*env)->ExceptionCheck(env)) return 0;
+              (*env)->ExceptionDescribe(env);
+              (*env)->ExceptionClear(env);
+              return 1;
+          }
+
+          static int load_class(JNIEnv *env) {
+              if (overlay) return 0;
+              jclass loader = (*env)->FindClass(env, "java/lang/ClassLoader");
+              if (failed(env)) return 1;
+              jmethodID system = (*env)->GetStaticMethodID(env, loader,
+                  "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
+              jmethodID load = (*env)->GetMethodID(env, loader,
+                  "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+              jobject parent = (*env)->CallStaticObjectMethod(env, loader, system);
+              jclass memory = (*env)->FindClass(env, "dalvik/system/InMemoryDexClassLoader");
+              if (failed(env)) return 1;
+              jmethodID make = (*env)->GetMethodID(env, memory,
+                  "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
+              jobject buffer = (*env)->NewDirectByteBuffer(env, classes_dex, classes_dex_len);
+              jobject dex = (*env)->NewObject(env, memory, make, buffer, parent);
+              if (failed(env)) return 1;
+              jstring name = (*env)->NewStringUTF(env, "shaderbg.Overlay");
+              jobject found = (*env)->CallObjectMethod(env, dex, load, name);
+              if (failed(env) || !found) return 1;
+              overlay = (jclass)(*env)->NewGlobalRef(env, found);
+              return 0;
+          }
+
+          static int run(const char *method) {
+              int attached;
+              JNIEnv *env = enter(&attached);
+              if (!env) {
+                  LOG("no Java VM");
+                  return 1;
+              }
+              int result = 1;
+              if ((*env)->PushLocalFrame(env, 16) == 0) {
+                  if (load_class(env) == 0) {
+                      jmethodID id = (*env)->GetStaticMethodID(env, overlay, method, "()V");
+                      if (!failed(env)) {
+                          (*env)->CallStaticVoidMethod(env, overlay, id);
+                          result = failed(env);
+                      }
+                  }
+                  (*env)->PopLocalFrame(env, NULL);
+              }
+              if (attached) (*vm)->DetachCurrentThread(vm);
+              return result;
+          }
+
+          __attribute__((visibility("default")))
+          int sunbird_native_init(const void *api) {
+              (void)api;
+              return run("start");
+          }
+
+          __attribute__((visibility("default")))
+          void sunbird_native_unload(void) {
+              run("stop");
+          }
+          C
+
+          cat > src/plugin.js <<'JS'
+          // @description Crimson moon animated shader over Discord (Android 13+)
+          // @version 0.1.__RUN__
+          // @author me
+          // @permissions native
+          // @platform android-arm64
+
+          if (phoenix.native) {
+            phoenix.native
+              .load("__URL__", "__SHA__")
+              .catch((error) => phoenix.ui.toast("Shader: " + error));
+          }
+          JS
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          JAR=$(ls -d "$ANDROID_HOME"/platforms/android-*/ | sort -V | tail -1)android.jar
+          TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          javac -source 11 -target 11 -classpath "$JAR" -d classes src/shaderbg/Overlay.java
+          "${TOOLS}d8" --min-api 33 --lib "$JAR" --output dex classes/shaderbg/*.class
+          (cd dex && xxd -i classes.dex > ../src/dex.h)
+          CC="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang"
+          "$CC" -shared -fPIC -O2 -Wall -o out/libshaderbg.so src/loader.c -llog -ldl
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v${{ github.run_number }}"
+          URL="https://github.com/${{ github.repository }}/releases/download/$TAG/libshaderbg.so"
+          SHA=$(sha256sum out/libshaderbg.so | cut -d' ' -f1)
+          sed -e "s|__URL__|$URL|" -e "s|__SHA__|$SHA|" -e "s|__RUN__|${{ github.run_number }}|" \
+            src/plugin.js > out/crimson-shader.js
+          gh release create "$TAG" out/libshaderbg.so out/crimson-shader.js \
+            --repo "${{ github.repository }}" --title "$TAG" --notes "Crimson shader"
